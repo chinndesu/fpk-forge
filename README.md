@@ -1,10 +1,10 @@
-# 飞牛 NAS 视频自动转码工具（双路版）
+# fpk-forge · 媒体自动压缩转码
 
 面向飞牛 fnOS 的本地视频转码应用，在上游
 [yang1245789/fpk-converter](https://github.com/yang1245789/fpk-converter) 的 v1.0.56 基础上，
 增加了 **GPU + CPU 双路并行转码** 等能力。
 
-- 当前版本：`v1.1.0`
+- 当前版本：`v1.2.0`
 - 安装包：[Releases](https://github.com/chinndesu/fpk-converter/releases)
 
 ## 本 fork 相对上游的改动
