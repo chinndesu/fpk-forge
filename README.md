@@ -5,7 +5,7 @@
 增加了 **GPU + CPU 双路并行转码** 等能力。
 
 - 当前版本：`v1.2.0`
-- 安装包：[Releases](https://github.com/chinndesu/fpk-converter/releases)
+- 安装包：[Releases](https://github.com/chinndesu/fpk-forge/releases)
 
 ## 本 fork 相对上游的改动
 
@@ -29,7 +29,7 @@
 
 ## 安装
 
-1. 从 [Releases](https://github.com/chinndesu/fpk-converter/releases) 下载 `fpkconverter-*.fpk`
+1. 从 [Releases](https://github.com/chinndesu/fpk-forge/releases) 下载 `fpkconverter-*.fpk`
 2. 飞牛应用中心 → 手动安装
 3. 应用设置 → 授权目录，给视频目录授予读写权限
 
