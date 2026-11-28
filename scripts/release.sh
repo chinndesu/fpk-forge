@@ -13,6 +13,6 @@ git archive "$BRANCH" | tar -x -C "$TMP"
 [ -x "$FN_PACK" ] || { echo "找不到 fnpack"; exit 1; }
 ( cd "$TMP" && "$FN_PACK" build -d . ) || { echo "打包失败"; exit 1; }
 mkdir -p "$OUT"; rm -f "$OUT"/*.fpk
-mv -f "$TMP/fpkconverter.fpk" "$OUT/fpkconverter-v${V}.fpk"
-chmod 644 "$OUT/fpkconverter-v${V}.fpk"; chmod 755 "$OUT"
-ls -l "$OUT/fpkconverter-v${V}.fpk"
+mv -f "$TMP/fpkconverter.fpk" "$OUT/fpk-forge-v${V}.fpk"
+chmod 644 "$OUT/fpk-forge-v${V}.fpk"; chmod 755 "$OUT"
+ls -l "$OUT/fpk-forge-v${V}.fpk"
