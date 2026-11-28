@@ -1,6 +1,6 @@
 appname               = fpkconverter
-version               = 1.1.0
-display_name          = 视频转码
+version               = 1.2.0
+display_name          = fpk-forge
 desc                  = NAS视频转码（本地自用硬件转码版，支持访问 GPU 设备）
 arch                  = x86_64
 source                = thirdparty
