@@ -4,7 +4,7 @@
 [yang1245789/fpk-converter](https://github.com/yang1245789/fpk-converter) 的 v1.0.56 基础上，
 增加了 **GPU + CPU 双路并行转码** 等能力。
 
-- 当前版本：`v1.2.0`
+- 当前版本：`v1.2.1`
 - 安装包：[Releases](https://github.com/chinndesu/fpk-forge/releases)
 
 ## 本 fork 相对上游的改动
