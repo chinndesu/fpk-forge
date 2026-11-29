@@ -173,9 +173,25 @@ _VIDEO_EXTS = {'.mp4', '.avi', '.mov', '.mkv', '.flv', '.wmv', '.webm', '.m4v', 
 
 
 def _count_pending():
+    known = set()
+    try:
+        db = sqlite3.connect(DB_PATH, timeout=5)
+        try:
+            known.update(r[0] for r in db.execute('select filepath from processed_files where success=1'))
+            try:
+                known.update(r[0] for r in db.execute('select filepath from problem_files'))
+            except sqlite3.Error:
+                pass
+        finally:
+            db.close()
+    except Exception:
+        pass
+
     total = 0
+    pending = 0
+
     def walk(d, depth):
-        nonlocal total
+        nonlocal total, pending
         if depth > 20:
             return
         try:
@@ -183,30 +199,19 @@ def _count_pending():
                 try:
                     if e.is_dir(follow_symlinks=False):
                         walk(e.path, depth + 1)
-                    elif e.is_file() and os.path.splitext(e.name)[1].lower() in _VIDEO_EXTS:
+                    elif os.path.splitext(e.name)[1].lower() in _VIDEO_EXTS:
                         total += 1
+                        if e.path not in known:
+                            pending += 1
                 except OSError:
                     pass
         except OSError:
             pass
+
     for d in (cfg.get('monitor_dirs') or []):
         if d and os.path.isdir(d):
             walk(d, 0)
-    known = 0
-    try:
-        db = sqlite3.connect(DB_PATH, timeout=5)
-        try:
-            known = db.execute('select count(*) from processed_files where success=1').fetchone()[0]
-            try:
-                known += db.execute('select count(*) from problem_files').fetchone()[0]
-            except sqlite3.Error:
-                pass
-        finally:
-            db.close()
-    except Exception:
-        pass
-    return max(0, total - known), total
-
+    return pending, total
 
 def _pending_loop():
     time.sleep(5)
@@ -553,6 +558,12 @@ def _parse_workers(lines):  # FPKC-WORKERS-UI
             if '当前文件:' in c:
                 w['file'] = c.split('当前文件:', 1)[1].strip()
             w['activity'] = c
+        elif c.startswith('转码完成:') or c.startswith('已替换原文件:') or \
+             c.startswith('转码后更大或相同') or c.startswith('文件太小') or \
+             c.startswith('跳过'):
+            w['file'] = ''
+            w['activity'] = ''
+            w['percent'] = 0
         else:
             w['activity'] = c
     return out
@@ -597,6 +608,27 @@ def api_status():
     process, lines = _process_snapshot()
     process['workers'] = _parse_workers(lines)
     _update_eta(process['workers'])
+    try:
+        _wk = process['workers']
+        _done = 0
+        if process.get('started_at'):
+            _since = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(process['started_at']))
+            _db = sqlite3.connect(DB_PATH, timeout=5)
+            try:
+                _done = _db.execute(
+                    'select count(*) from processed_files where processed_at >= ?', (_since,)).fetchone()[0]
+            finally:
+                _db.close()
+        _act = sum(1 for k in ('gpu', 'cpu') if (_wk.get(k) or {}).get('file'))
+        _frac = sum(float((_wk.get(k) or {}).get('percent') or 0) for k in ('gpu', 'cpu')) / 100.0
+        _pend = int(_pending_cache.get('pending', 0) or 0)
+        _total = _done + _act + _pend
+        process['batch'] = {
+            'done': _done, 'active': _act, 'pending': _pend, 'total': _total,
+            'percent': round((_done + _frac) / _total * 100, 1) if _total else 0,
+        }
+    except Exception:
+        process['batch'] = {'done': 0, 'active': 0, 'pending': 0, 'total': 0, 'percent': 0}
     display_error = last_error or process.get('last_error', '')
     return jsonify({'running':process['running'], 'config':cfg, 'error':display_error,
                     'process':process, 'recent_log':lines,
@@ -974,7 +1006,7 @@ HTML = '''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
 <div class="ct2">
 <div id="errmsg" class="errmsg"></div>
 <div class="stats4">
-<div class="mc"><div class="mi">📈</div><div><div class="ml">转码进度</div><div class="mv" id="k_progress">-</div></div></div>
+<div class="mc"><div class="mi">📈</div><div><div class="ml">总进度</div><div class="mv" id="k_total">-</div><div class="info" id="k_batch" style="margin-top:2px">- / - 个文件</div></div></div>
 <div class="mc"><div class="mi">⏱</div><div><div class="ml">运行耗时</div><div class="mv" id="k_uptime">-</div></div></div>
 <div class="mc"><div class="mi">📋</div><div><div class="ml">待处理</div><div class="mv" id="tp">-</div></div></div>
 <div class="mc"><div class="mi">💾</div><div><div class="ml">节省空间</div><div class="mv"><span id="ts">0</span> <span style="font-size:14px;color:#6b7280">GB</span></div></div></div>
@@ -1012,7 +1044,9 @@ HTML = '''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
 <div class="cfgcol"><div class="cfgh">高级控制</div>
 <div class="fg"><label><input type="checkbox" id="use_gpu" {%if config.use_gpu%}checked{%endif%} onchange="syncDual()"> GPU加速 (QSV)</label><div class="info" id="gpu_hint"></div></div>
 <div class="fg"><label><input type="checkbox" id="dual_worker" {%if config.dual_worker%}checked{%endif%}> GPU + CPU 同时转码</label><div class="info">GPU 走 QSV、CPU 走 x265，各跑一个任务。</div></div>
-<div class="fg"><label>开机自动启动</label><div class="info">已启用，服务启动后 30 秒自动开始转码。</div></div>
+<div class="fg"><label><input type="checkbox" id="auto_start" {%if config.auto_start%}checked{%endif%}> 开机自动启动</label>
+<div style="display:flex;gap:8px;align-items:center;margin-top:6px"><span class="info" style="margin:0">延迟</span><input type="number" id="auto_start_delay" min="0" max="600" value="{{config.auto_start_delay|default(30)}}" style="width:90px"><span class="info" style="margin:0">秒</span></div>
+<div class="info">服务启动后等待指定秒数再开始转码，等存储卷就绪。</div></div>
 <button class="btn bt1" onclick="saveCfg()">保存配置</button>
 <div class="info">日志: {{conv_log}}<br>数据库: {{db_path}}</div>
 </div>
@@ -1038,8 +1072,8 @@ function toggleResizeCustom(){let m=el('resize_mode').value;el('custom_resize_wr
 function applyGpuAvail(s){let g=el('use_gpu'),h=el('gpu_hint');let ok=((s.gpu_devices||[]).length>0);if(!g)return;g.disabled=!ok;if(!ok){g.checked=false;}if(h)h.textContent=ok?'':'未检测到可用的 /dev/dri 渲染设备，已禁用 GPU 加速';syncDual()}
 function fmtDur(v){v=Number(v)||0;if(v<60)return v+' 秒';let m=Math.floor(v/60);if(m<60)return m+' 分 '+(v%60)+' 秒';let h=Math.floor(m/60);return h+' 小时 '+(m%60)+' 分'}
 function syncDual(){let g=el('use_gpu'),d=el('dual_worker');if(!g||!d)return;d.disabled=!g.checked;if(!g.checked)d.checked=false}
-function saveCfg(){let d={monitor_dirs:monitorDirs,crf:parseInt(el('crf').value),preset:el('preset').value,threads:parseInt(el('threads').value),min_file_size:parseInt(el('min_file_size').value)||0,codec:el('codec').value,container:el('container').value,use_gpu:el('use_gpu').checked,dual_worker:el('use_gpu').checked&&el('dual_worker').checked,resize_mode:el('resize_mode').value,custom_resize:el('custom_resize').value};fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(r=>{if(!r.ok)throw new Error(r.status);return r.json()}).then(d=>{if(d.success)alert('已保存');else alert('保存失败')}).catch(e=>alert('保存失败: '+e.message))}
-async function refresh(){try{let s=await fetch('/api/status').then(r=>{if(!r.ok)throw new Error(r.status);return r.json()});let b=el('badge');b.textContent=s.running?'运行中':'已停止';b.className='badge '+(s.running?'bg':'br');s.config&&(el('monitor_dir').value=s.config.monitor_dir,el('crf').value=s.config.crf,el('preset').value=s.config.preset,el('threads').value=s.config.threads,el('min_file_size').value=s.config.min_file_size!=null?s.config.min_file_size:10,el('codec').value=s.config.codec,el('container').value=s.config.container,el('use_gpu').checked=s.config.use_gpu!==false,el('dual_worker').checked=s.config.dual_worker!==false,syncDual(),el('resize_mode').value=s.config.resize_mode||'1080p',el('custom_resize').value=s.config.custom_resize||'');if(s.config&&s.config.monitor_dirs){let nd=(s.config.monitor_dirs||[]).filter(x=>x);if(nd.join('|')!==monitorDirs.join('|')){monitorDirs=nd;renderDirs()}}toggleResizeCustom();applyGpuAvail(s);let p=s.process||{};el('process_pid').textContent=p.pid||'-';el('process_uptime').textContent=p.uptime_seconds!=null?fmtDur(p.uptime_seconds):'-';let pct=0;let _w=p.workers||{};['gpu','cpu'].forEach(function(k){let o=_w[k]||{},f=el(k+'_file'),fl=el(k+'_fill'),tx=el(k+'_text'),box=el(k+'_box');if(!f)return;let busy=!!(o.file||o.activity);if(box)box.className='pwrap'+(busy?'':' idle');f.textContent=o.file||'-';let pc=Math.max(0,Math.min(100,Number(o.percent||0)));fl.style.width=pc+'%';let et=el(k+'_eta');if(et)et.textContent=(busy&&o.eta>0)?('剩余约 '+fmtDur(o.eta)):'';tx.textContent=!busy?'空闲':(pc>0?pc.toFixed(1)+'%':((o.activity||'').indexOf('等待')>=0?'等待中':((o.activity||'').indexOf('跳过')>=0?'跳过':'进行中')))});el('last_error_text').textContent=s.error||p.last_error||'无';el('recent_log').textContent=(s.recent_log&&s.recent_log.length)?s.recent_log.join('\\n'):'暂无日志';let l=await fetch('/api/logs').then(r=>{if(!r.ok)throw new Error(r.status);return r.json()});(function(){var _wk=p.workers||{};var _mx=Math.max(Number((_wk.gpu||{}).percent||0),Number((_wk.cpu||{}).percent||0));if(el('k_progress'))el('k_progress').textContent=_mx>0?_mx.toFixed(1)+'%':'-';if(el('k_uptime'))el('k_uptime').textContent=p.uptime_seconds!=null?fmtDur(p.uptime_seconds):'-';})();el('tp').textContent=(l.pending!=null?l.pending:'-');el('ts').textContent=(l.total_saved_mb/1024).toFixed(2);el('tc2').textContent=l.total_count!=null?l.total_count:l.logs.length;let t=el('tb');t.innerHTML='';l.logs.forEach(r=>{let tr=document.createElement('tr');['filepath','file_size_mb','saved_size_mb'].forEach(k=>{let td=document.createElement('td');td.textContent=r[k];tr.appendChild(td)});if(r.success&&r.saved_size>=0){if(r.worker==='gpu'){tr.style.background='#f2f5ff'}else if(r.worker==='cpu'){tr.style.background='#f1fbf5'}}let sd=document.createElement('td');if(r.saved_size===0&&r.success){sd.textContent='成功';sd.className='suc'}else if(r.saved_size===-2){sd.textContent='达标';sd.className='skip2'}else if(r.saved_size<0){sd.textContent='跳过';sd.className='skip'}else if(r.success){sd.textContent='成功';sd.className='suc'}else{sd.textContent='失败';sd.className='err'}tr.appendChild(sd);let td=document.createElement('td');td.textContent=r.processed_at;tr.appendChild(td);t.appendChild(tr)})}catch(e){console.error('refresh error:',e)}}
+function saveCfg(){let d={monitor_dirs:monitorDirs,crf:parseInt(el('crf').value),preset:el('preset').value,threads:parseInt(el('threads').value),min_file_size:parseInt(el('min_file_size').value)||0,codec:el('codec').value,container:el('container').value,use_gpu:el('use_gpu').checked,dual_worker:el('use_gpu').checked&&el('dual_worker').checked,auto_start:el('auto_start').checked,auto_start_delay:parseInt(el('auto_start_delay').value)||0,resize_mode:el('resize_mode').value,custom_resize:el('custom_resize').value};fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(r=>{if(!r.ok)throw new Error(r.status);return r.json()}).then(d=>{if(d.success)alert('已保存');else alert('保存失败')}).catch(e=>alert('保存失败: '+e.message))}
+async function refresh(){try{let s=await fetch('/api/status').then(r=>{if(!r.ok)throw new Error(r.status);return r.json()});let b=el('badge');b.textContent=s.running?'运行中':'已停止';b.className='badge '+(s.running?'bg':'br');s.config&&(el('monitor_dir').value=s.config.monitor_dir,el('crf').value=s.config.crf,el('preset').value=s.config.preset,el('threads').value=s.config.threads,el('min_file_size').value=s.config.min_file_size!=null?s.config.min_file_size:10,el('codec').value=s.config.codec,el('container').value=s.config.container,el('use_gpu').checked=s.config.use_gpu!==false,el('dual_worker').checked=s.config.dual_worker!==false,syncDual(),el('auto_start').checked=s.config.auto_start===true,el('auto_start_delay').value=(s.config.auto_start_delay!=null?s.config.auto_start_delay:30),el('resize_mode').value=s.config.resize_mode||'1080p',el('custom_resize').value=s.config.custom_resize||'');if(s.config&&s.config.monitor_dirs){let nd=(s.config.monitor_dirs||[]).filter(x=>x);if(nd.join('|')!==monitorDirs.join('|')){monitorDirs=nd;renderDirs()}}toggleResizeCustom();applyGpuAvail(s);let p=s.process||{};el('process_pid').textContent=p.pid||'-';el('process_uptime').textContent=p.uptime_seconds!=null?fmtDur(p.uptime_seconds):'-';let pct=0;let _w=p.workers||{};['gpu','cpu'].forEach(function(k){let o=_w[k]||{},f=el(k+'_file'),fl=el(k+'_fill'),tx=el(k+'_text'),box=el(k+'_box');if(!f)return;let busy=!!(o.file||o.activity);if(box)box.className='pwrap'+(busy?'':' idle');f.textContent=o.file||'-';let pc=Math.max(0,Math.min(100,Number(o.percent||0)));fl.style.width=pc+'%';let et=el(k+'_eta');if(et)et.textContent=(busy&&o.eta>0)?('剩余约 '+fmtDur(o.eta)):'';tx.textContent=!busy?'空闲':(pc>0?pc.toFixed(1)+'%':((o.activity||'').indexOf('等待')>=0?'等待中':((o.activity||'').indexOf('跳过')>=0?'跳过':'进行中')))});el('last_error_text').textContent=s.error||p.last_error||'无';el('recent_log').textContent=(s.recent_log&&s.recent_log.length)?s.recent_log.join('\\n'):'暂无日志';let l=await fetch('/api/logs').then(r=>{if(!r.ok)throw new Error(r.status);return r.json()});(function(){var b=p.batch||{};if(el('k_total'))el('k_total').textContent=(b.total>0?Number(b.percent||0).toFixed(1)+'%':'-');if(el('k_batch'))el('k_batch').textContent=(b.total>0?((b.done||0)+' / '+b.total+' 个文件'):'- / - 个文件');if(el('k_uptime'))el('k_uptime').textContent=p.uptime_seconds!=null?fmtDur(p.uptime_seconds):'-';})();el('tp').textContent=(l.pending!=null?l.pending:'-');el('ts').textContent=(l.total_saved_mb/1024).toFixed(2);el('tc2').textContent=l.total_count!=null?l.total_count:l.logs.length;let t=el('tb');t.innerHTML='';l.logs.forEach(r=>{let tr=document.createElement('tr');['filepath','file_size_mb','saved_size_mb'].forEach(k=>{let td=document.createElement('td');td.textContent=r[k];tr.appendChild(td)});if(r.success&&r.saved_size>=0){if(r.worker==='gpu'){tr.style.background='#f2f5ff'}else if(r.worker==='cpu'){tr.style.background='#f1fbf5'}}let sd=document.createElement('td');if(r.saved_size===0&&r.success){sd.textContent='成功';sd.className='suc'}else if(r.saved_size===-2){sd.textContent='达标';sd.className='skip2'}else if(r.saved_size<0){sd.textContent='跳过';sd.className='skip'}else if(r.success){sd.textContent='成功';sd.className='suc'}else{sd.textContent='失败';sd.className='err'}tr.appendChild(sd);let td=document.createElement('td');td.textContent=r.processed_at;tr.appendChild(td);t.appendChild(tr)})}catch(e){console.error('refresh error:',e)}}
 function el(id){return document.getElementById(id)}
 var browsePath='/';
 async function openBrowser(p){if(p){browsePath=p}else{let v=(el('monitor_dir').value||'').trim();browsePath=v.startsWith('/')?v:'/'}try{let d=await fetch('/api/browse?path='+encodeURIComponent(browsePath)).then(r=>{if(!r.ok)return r.json().then(j=>{throw new Error(j.error||r.status)});return r.json()});if(d.error){alert(d.error);return}let m=el('modal'),lst=el('blist');browsePath=d.path;el('bpath').textContent=d.path;if(el('browser_path_input'))el('browser_path_input').value=d.path;lst.innerHTML='';if(d.message){let tip=document.createElement('div');tip.style.cssText='padding:12px 14px;background:#fef3c7;color:#78350f;border-radius:8px;margin-bottom:10px;white-space:pre-wrap;font-size:13px;line-height:1.5';tip.textContent=d.message;lst.appendChild(tip)}if(d.path!=='/'){let b=document.createElement('div');b.className='bitem';b.textContent='.. 返回上级';b.onclick=()=>openBrowser(d.path.split('/').slice(0,-1).join('/')||'/');lst.appendChild(b)}d.entries.forEach(e=>{let b=document.createElement('div');b.className='bitem';b.textContent=e.name+(e.is_dir?'/':'');if(e.pinned){b.style.fontWeight='600';b.title='已保存的监控目录'}if(e.no_access){b.style.opacity='0.4';b.title='无权限';if(e.is_dir)b.onclick=()=>alert('无权限访问此目录（请在应用设置 → 授权目录中授予读写权限）')}else if(e.is_dir){b.onclick=()=>openBrowser(e.path)}else{b.style.opacity='0.5'}lst.appendChild(b)});m.style.display='flex'}catch(e){alert('浏览目录失败: '+e.message)}}

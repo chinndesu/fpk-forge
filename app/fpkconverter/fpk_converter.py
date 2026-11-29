@@ -12,7 +12,7 @@ import hashlib
 import re
 from pathlib import Path
 
-VERSION = '1.2.0'
+VERSION = '1.2.1'
 
 
 class Database:
